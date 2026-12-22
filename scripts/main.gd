@@ -551,20 +551,23 @@ func _update_player_avatars() -> void:
 # (cÃ¡mara del J2): cada mitad oculta el avatar de SU jugador. Se aplica DESPUÃ‰S
 # de _update_split_mirrors (que iguala visible al original cada frame).
 func _split_hide_own_avatar() -> void:
-	for mi in _mirrors:
-		var ov: Variant = mi["orig"]
-		if ov == null or not is_instance_valid(ov):
-			continue
-		var nm: String = (ov as Node).name
-		if not (nm.begins_with("PlayerAvatar_") or nm.begins_with("PlayerTurret_")):
-			continue
-		var s: int = int(nm.split("_")[1])
-		var c1: Variant = mi["c1"]
-		if c1 != null and is_instance_valid(c1):
-			(c1 as Node3D).visible = s != 0
-		var c2: Variant = mi["c2"]
-		if c2 != null and is_instance_valid(c2):
-			(c2 as Node3D).visible = s != 1
+	# Los avatares son pocos: lookup por instance_id en vez de recorrer todos los espejos.
+	for s in player_avatars.size():
+		var av: Dictionary = player_avatars[s]
+		for n_v in [av.get("base"), av.get("turret")]:
+			if n_v == null or not is_instance_valid(n_v):
+				continue
+			var n := n_v as Node3D
+			var mi_v: Variant = _mirror_of.get(n.get_instance_id())
+			if mi_v == null:
+				continue
+			var mi: Dictionary = mi_v
+			var c1_v: Variant = mi["c1"]
+			if c1_v != null and is_instance_valid(c1_v):
+				(c1_v as Node3D).visible = s != 0
+			var c2_v: Variant = mi["c2"]
+			if c2_v != null and is_instance_valid(c2_v):
+				(c2_v as Node3D).visible = s != 1
 
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # SPLIT SCREEN 2P (local, mismas reglas que LAN: base compartida,
@@ -601,25 +604,33 @@ func _split_scan_new_nodes() -> void:
 func _register_split_mirror(orig: Node3D) -> void:
 	if vp_a == null or vp_b == null:
 		return
-	var c1: Node3D = _split_clone_into(orig, vp_a)
-	var c2: Node3D = _split_clone_into(orig, vp_b)
+	var simple: bool = orig is MeshInstance3D and orig.has_meta("split_simple")
+	var c1: Node3D = null
+	var c2: Node3D = null
+	if simple:
+		c1 = _split_clone_simple(orig as MeshInstance3D, vp_a)
+		c2 = _split_clone_simple(orig as MeshInstance3D, vp_b)
+	else:
+		c1 = _split_clone_into(orig, vp_a)
+		c2 = _split_clone_into(orig, vp_b)
 	if c1 == null and c2 == null:
 		return
 	var mi: Dictionary = {
 		"orig": orig, "c1": c1, "c2": c2,
 		"oid": orig.get_instance_id(),
-		"ap_o": orig.get_node_or_null("AnimationPlayer") as AnimationPlayer,
-		"ap1": c1.get_node_or_null("AnimationPlayer") as AnimationPlayer if c1 != null else null,
-		"ap2": c2.get_node_or_null("AnimationPlayer") as AnimationPlayer if c2 != null else null,
-		"has_rifle": orig.get_node_or_null("Rifle") != null,
+		"ap_o": null if simple else orig.get_node_or_null("AnimationPlayer") as AnimationPlayer,
+		"ap1": null if simple or c1 == null else c1.get_node_or_null("AnimationPlayer") as AnimationPlayer,
+		"ap2": null if simple or c2 == null else c2.get_node_or_null("AnimationPlayer") as AnimationPlayer,
+		"has_rifle": false if simple else orig.get_node_or_null("Rifle") != null,
 		# Rifle y skeleton resueltos una sola vez: buscarlos por nombre dentro del loop
 		# de espejos eran 2 busquedas por soldado, por mitad, cada frame.
-		"rf_o": orig.get_node_or_null("Rifle") as Node3D,
-		"rf1": c1.get_node_or_null("Rifle") as Node3D if c1 != null else null,
-		"rf2": c2.get_node_or_null("Rifle") as Node3D if c2 != null else null,
-		"sk1": c1.get_node_or_null("Rig/Skeleton3D") as Skeleton3D if c1 != null else null,
-		"sk2": c2.get_node_or_null("Rig/Skeleton3D") as Skeleton3D if c2 != null else null,
-		"spins": _split_collect_spins(orig, c1, c2)
+		"rf_o": null if simple else orig.get_node_or_null("Rifle") as Node3D,
+		"rf1": null if simple or c1 == null else c1.get_node_or_null("Rifle") as Node3D,
+		"rf2": null if simple or c2 == null else c2.get_node_or_null("Rifle") as Node3D,
+		"sk1": null if simple or c1 == null else c1.get_node_or_null("Rig/Skeleton3D") as Skeleton3D,
+		"sk2": null if simple or c2 == null else c2.get_node_or_null("Rig/Skeleton3D") as Skeleton3D,
+		"spins": [] if simple else _split_collect_spins(orig, c1, c2),
+		"simple": simple
 	}
 	_mirrors.append(mi)
 	_mirror_of[mi["oid"]] = mi   # lookup O(1) en _split_scan_new_nodes
@@ -644,17 +655,43 @@ func _split_collect_spins(orig: Node3D, c1: Node3D, c2: Node3D) -> Array:
 		out.append({"o": so, "c1": s1, "c2": s2})
 	return out
 
+func _split_clone_simple(orig: MeshInstance3D, vp: SubViewport) -> MeshInstance3D:
+	# Sólo para nodos de bala creados por _create_projectile: no tienen hijos, audio,
+	# animación, rifle ni skeleton. Compartir mesh/material evita duplicate(true) y los
+	# lookups del camino completo, sin cambiar la apariencia.
+	if vp == null:
+		return null
+	var copy := MeshInstance3D.new()
+	copy.name = orig.name
+	copy.mesh = orig.mesh
+	copy.material_override = orig.material_override
+	copy.cast_shadow = orig.cast_shadow
+	copy.transform = orig.transform
+	copy.visible = orig.visible
+	vp.add_child(copy)
+	return copy
+
+
 func _split_clone_into(orig: Node3D, vp: SubViewport) -> Node3D:
 	if vp == null:
 		return null
 	var copy: Node3D = orig.duplicate(true) as Node3D
 	if copy == null:
 		return null
+	if copy.get_child_count() == 0:
+		vp.add_child(copy)
+		return copy
 	# Silenciar audio en la copia (el original ya suena en el Ã¡rbol principal)
-	for a in copy.find_children("", "AudioStreamPlayer"):
-		(a as AudioStreamPlayer).volume_db = -80.0
-	for a3 in copy.find_children("", "AudioStreamPlayer3D"):
-		(a3 as AudioStreamPlayer3D).volume_db = -80.0
+	# Una sola pasada recursiva: antes eran dos find_children por cada copia.
+	var audio_stack: Array = [copy]
+	while not audio_stack.is_empty():
+		var an: Node = audio_stack.pop_back()
+		if an is AudioStreamPlayer:
+			(an as AudioStreamPlayer).volume_db = -80.0
+		elif an is AudioStreamPlayer3D:
+			(an as AudioStreamPlayer3D).volume_db = -80.0
+		for ac in an.get_children():
+			audio_stack.append(ac)
 	vp.add_child(copy)
 	return copy
 
@@ -663,6 +700,12 @@ func _sync_split_copy(mi: Dictionary, orig: Node3D, ckey: String, akey: String) 
 	if c_v == null or not is_instance_valid(c_v):
 		return
 	var c := c_v as Node3D
+	if bool(mi.get("simple", false)):
+		c.position = orig.position
+		c.rotation = orig.rotation
+		c.scale = orig.scale
+		c.visible = orig.visible
+		return
 	c.position = orig.position
 	c.rotation = orig.rotation
 	c.scale = orig.scale
@@ -700,11 +743,13 @@ func _sync_split_copy(mi: Dictionary, orig: Node3D, ckey: String, akey: String) 
 func _update_split_mirrors() -> void:
 	if _mirrors.is_empty():
 		return
-	# Una sola pasada: lo muerto se descarta reconstruyendo la lista. Antes se hacia
-	# _mirrors.erase(mi) dentro del loop, y Array.erase recorre todo el array: con
-	# cientos de balas/efectos muriendo por frame eso era O(n^2) cada frame.
-	var keep: Array = []
-	for mi in _mirrors:
+	# Una sola pasada: compactamos in-place. Antes se hacia _mirrors.erase(mi) dentro
+	# del loop, y Array.erase recorre todo el array: con cientos de balas/efectos
+	# muriendo por frame eso era O(n^2) cada frame. No allocamos una lista `keep`.
+	var n_mirrors: int = _mirrors.size()
+	var write_i: int = 0
+	for read_i in n_mirrors:
+		var mi: Dictionary = _mirrors[read_i]
 		var orig_v: Variant = mi["orig"]
 		if orig_v == null or not is_instance_valid(orig_v) or (orig_v as Node).get_parent() == null:
 			_mirror_of.erase(mi["oid"])
@@ -715,7 +760,8 @@ func _update_split_mirrors() -> void:
 			if c2v != null and is_instance_valid(c2v):
 				(c2v as Node).queue_free()
 			continue
-		keep.append(mi)
+		_mirrors[write_i] = mi
+		write_i += 1
 		var orig := orig_v as Node3D
 		_sync_split_copy(mi, orig, "c1", "ap1")
 		_sync_split_copy(mi, orig, "c2", "ap2")
@@ -734,7 +780,8 @@ func _update_split_mirrors() -> void:
 				cn.position = so.position
 				cn.rotation = so.rotation
 				cn.scale = so.scale
-	_mirrors = keep
+	if write_i != n_mirrors:
+		_mirrors.resize(write_i)
 
 func _split_viewport_size() -> Vector2i:
 	var vp := get_viewport().get_visible_rect().size
@@ -6296,6 +6343,9 @@ func _create_projectile(radius: float, color: Color) -> MeshInstance3D:
 	var m := MeshInstance3D.new()
 	m.mesh = sm
 	m.material_override = mat
+	# Marca para el camino liviano de split: esta función sólo crea una malla hoja,
+	# sin audio, animación, rifle ni skeleton.
+	m.set_meta("split_simple", true)
 	return m
 
 func _enemy_shoot(from: Vector3, target: Vector3) -> void:
